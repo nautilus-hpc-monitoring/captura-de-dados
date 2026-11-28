@@ -2758,6 +2758,38 @@ def lambda_handler_analista(event, context):
     return executar_analista()
 
 
+def telemetria_recente_operador(g, agora):
+    inicio = agora - pd.Timedelta(hours=24)
+    ultima_coleta = g["TIMESTAMP"].max()
+    amostras = g[g["TIMESTAMP"].between(inicio, agora) | g["TIMESTAMP"].eq(ultima_coleta)]
+    amostras = amostras.set_index("TIMESTAMP").sort_index()
+
+    capacidade_disco = amostras["DISCO_TOTAL"].where(amostras["DISCO_TOTAL"] > 0)
+    disco = amostras["DISCO_PERCENT"].fillna(100 * amostras["DISCO_USED"] / capacidade_disco)
+    capacidade_swap = amostras["SWAP_USED"] + amostras["SWAP_FREE"]
+    swap = amostras["SWAP_PERCENT"].fillna(
+        100 * amostras["SWAP_USED"] / capacidade_swap.where(capacidade_swap > 0)
+    )
+    valores = pd.DataFrame({
+        "CPU": amostras["CPU_PERCENT"],
+        "RAM": amostras["RAM_PERCENT"],
+        "DISCO": disco,
+        "SWAP": swap,
+    })
+    valores = valores.where((valores >= 0) & (valores <= 100))
+
+    # Inclui a hora em andamento e deixa lacunas onde não houve coleta.
+    horas = pd.date_range(inicio.floor("h"), agora.floor("h"), freq="h")
+    medias = valores.loc[inicio:agora].resample("1h").mean().reindex(horas)
+
+    return {
+        "ultima_coleta": ultima_coleta,
+        "valores": valores.loc[ultima_coleta].to_dict(),
+        "datas": [inicio, *horas[1:]],
+        "series": medias.to_dict(orient="list"),
+    }
+
+
 def executar_operador():
     if not 0 < PASSO <= 300 or 3600 % PASSO or not 0 < COBERTURA <= 1:
         raise ValueError("COLETA_SEGUNDOS deve dividir 3600; cobertura deve estar entre 0 e 1.")
@@ -2791,6 +2823,7 @@ def executar_operador():
             continue
         no = montar_no_operador(s3, bucket, g, host, informacao["id_cluster"],
                                 informacao["limites"], agora, hoje, semana)
+        no["telemetria_24h"] = telemetria_recente_operador(g, agora)
         todos.append(no)
         por_cluster.setdefault(informacao["id_cluster"], []).append(no)
 
