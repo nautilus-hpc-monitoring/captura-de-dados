@@ -1,7 +1,7 @@
 """ETL do gestor: lê CSVs da Silver e publica o JSON da dashboard na Gold.
 
 MAPA DO ARQUIVO
-1. Configuração e nodes: variáveis de ambiente ou cadastro do banco.
+1. Configuração e nodes: constantes no código, segredos no .env ou cadastro do banco.
 2. Leitura da Silver: validação, filtro de datas e remoção de duplicatas.
 3. Publicação JSON e reutilização das previsões do período.
 4. Gráfico 1: ocupação de disco real e prevista.
@@ -14,16 +14,19 @@ MAPA DO ARQUIVO
 A captura continua em local2bronze.py; não é feita por esta ETL.
 Alertas, SLA e gráfico 4 são calculados pelo site usando o MySQL.
 Gestor: python silver2gold.py ou silver2gold.lambda_handler na Lambda.
-Analista: MODO_LOCAL=1 no teste local ou silver2gold.lambda_handler_analista na Lambda.
+Analista: silver2gold.lambda_handler_analista na Lambda (MODO_LOCAL é fixo no código).
 Operador: silver2gold.lambda_handler_operador na Lambda (HOSTNAMES ou OPERADOR_EMPRESA_ID).
 """
+import gzip
 import io
 import json
 import math
+import pickle
 import os
 import sys
 import tempfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -38,33 +41,40 @@ from dotenv import load_dotenv
 
 load_dotenv()
 FUSO = "America/Sao_Paulo"
-ORIGEM = os.getenv("GESTOR_FUSO_ORIGEM", FUSO)
+REGIAO = "us-east-1"
+BUCKET_NAME = "aws-bucket-nautilus-prod-2026"
+ORIGEM = FUSO
 SILVER = "02-silver/"
-GOLD = os.getenv("CLUSTER_GOLD_PREFIX", "03-gold/gestor").rstrip("/")
-PASSO = int(os.getenv("COLETA_SEGUNDOS", "10"))
-COBERTURA = float(os.getenv("COBERTURA_MINIMA", "0.8"))
+SILVER_MAX_WORKERS = 12
+SILVER_LOTE_DOWNLOADS = 100
+SILVER_DEADLINE_MARGEM_MS = 90_000
+CACHE_PREFIX = "02-silver/_cache/silver2gold/"
+GOLD = "03-gold/gestor"
+PASSO = 10
+COBERTURA = 0.8
 COLUNAS = ["CPU_PERCENT", "RAM_PERCENT", "RAM_TOTAL", "RAM_AVAILABLE",
            "SWAP_PERCENT", "SWAP_USED", "SWAP_FREE", "SWAP_IN", "SWAP_OUT",
            "DISCO_TOTAL", "DISCO_USED"]
-OPERADOR_GOLD_PREFIX = os.getenv("OPERADOR_GOLD_PREFIX", "03-gold/operador").rstrip("/")
-OPERADOR_CLUSTER_ID = int(os.getenv("OPERADOR_CLUSTER_ID", "0"))
-OPERADOR_LIMITE_ATENCAO = float(os.getenv("OPERADOR_LIMITE_ATENCAO", "75"))
-OPERADOR_LIMITE_CRITICO = float(os.getenv("OPERADOR_LIMITE_CRITICO", "90"))
+OPERADOR_GOLD_PREFIX = "03-gold/operador"
+OPERADOR_CLUSTER_ID = 0
+OPERADOR_LIMITE_ATENCAO = 75.0
+OPERADOR_LIMITE_CRITICO = 90.0
 OPERADOR_COLUNAS = list(COLUNAS) + ["DISCO_PERCENT"]
 
 # ETL Billing (Silver -> Gold Billing)
 # Modo fixo real: usa somente telemetria real da Silver.
 BILLING_MODO = "real"
-BILLING_DIAS_REAL = int(os.getenv("BILLING_DIAS_REAL", "90"))
-BILLING_TARIFA_BASE = float(os.getenv("BILLING_TARIFA_BASE", "0.44"))
-BILLING_TARIFA_AMPLITUDE = float(os.getenv("BILLING_TARIFA_AMPLITUDE", "0.18"))
-BILLING_ADICIONAL_PICO = float(os.getenv("BILLING_ADICIONAL_PICO", "0.16"))
+BILLING_DIAS_REAL = 90
+BILLING_TARIFA_BASE = 0.44
+BILLING_TARIFA_AMPLITUDE = 0.18
+BILLING_ADICIONAL_PICO = 0.16
 BILLING_ORIGEM_ALERTA = "[billing-etl]"
-BILLING_GOLD_PREFIX = os.getenv("BILLING_GOLD_PREFIX", "03-gold/billing").rstrip("/")
-BILLING_PRECO_API = os.getenv("BILLING_PRECO_API", "https://api.energy-charts.info/price")
-BILLING_PRECO_BZN = os.getenv("BILLING_PRECO_BZN", "DE-LU")
-BILLING_EUR_BRL = float(os.getenv("BILLING_EUR_BRL", "6.00"))
-BILLING_PRECO_FALLBACK_KWH = float(os.getenv("BILLING_PRECO_FALLBACK_KWH", "0.85"))
+BILLING_GOLD_PREFIX = "03-gold/billing"
+BILLING_PRECO_API = "https://api.energy-charts.info/price"
+BILLING_PRECO_BZN = "DE-LU"
+BILLING_EUR_BRL = 6.00
+BILLING_PRECO_FALLBACK_KWH = 0.85
+BILLING_EMPRESA_PADRAO = 1
 # Flags fixas no código (mesma ideia do USAR_DADOS_MOCKADOS no front).
 BILLING_USAR_DADOS_SINTETICOS = True
 BILLING_EXPANDIR_HOSTS_DEMO = False
@@ -73,10 +83,10 @@ BILLING_CORTAR_GRAFICO1_1512 = True
 BILLING_EXIGIR_PARAMETROS_API = True
 # Quando ativo, o custo sintético fica estável entre execuções (usa tarifa fallback fixa).
 BILLING_FIXAR_CUSTO_SINTETICO = True
-BILLING_PARAMS_URL = os.getenv("BILLING_PARAMS_URL", os.getenv("AUTH_URL", "http://localhost:3333/auth/").rstrip("/") + "/billing-parametros")
+BILLING_PARAMS_URL = "http://3.95.246.230:8080/auth/billing-parametros"
 BILLING_AUTH_EMAIL = os.getenv("BILLING_AUTH_EMAIL", os.getenv("AUTH_EMAIL", "")).strip()
 BILLING_AUTH_SENHA = os.getenv("BILLING_AUTH_SENHA", os.getenv("AUTH_PASSWORD", ""))
-BILLING_AUTH_HOSTNAME = os.getenv("BILLING_AUTH_HOSTNAME", os.getenv("AUTH_HOSTNAME", "")).strip()
+BILLING_AUTH_HOSTNAME = "alpha-node01"
 BILLING_ETL_API_KEY = os.getenv("ETL_API_KEY", "blablabla").strip()
 AUTH_CONTEXT_FILE = Path(__file__).resolve().parent / "silver_local" / ".auth_context.json"
 BILLING_HOSTNAMES_DEMO = [
@@ -179,43 +189,295 @@ def buscar_hosts_operador():
 
 
 # 2. SILVER: limpeza e filtro antes de juntar os arquivos na memória.
-def carregar_silver(s3, bucket, hosts, agora, inicio=None, colunas=None):
+class SilverTimeoutGuardError(RuntimeError):
+    pass
+
+
+def verificar_prazo(contexto, etapa):
+    if contexto is None:
+        return
+    try:
+        restante = contexto.get_remaining_time_in_millis()
+    except Exception:
+        return
+    if restante is not None and restante < SILVER_DEADLINE_MARGEM_MS:
+        raise SilverTimeoutGuardError(
+            f"Prazo insuficiente na Lambda durante {etapa}: {restante}ms restantes."
+        )
+
+
+def chave_dentro_janela(chave, inicio, fim):
+    data = data_da_chave(chave)
+    if data is None:
+        return True
+    ini = pd.Timestamp(inicio)
+    fim_local = pd.Timestamp(fim)
+    if data.tzinfo is None:
+        data = data.tz_localize(FUSO)
+    if ini.tzinfo is None:
+        ini = ini.tz_localize(FUSO)
+    if fim_local.tzinfo is None:
+        fim_local = fim_local.tz_localize(FUSO)
+    return ini.normalize() <= data <= fim_local.normalize()
+
+
+def hostname_da_chave(chave):
+    for pedaco in chave.split("/"):
+        if pedaco.startswith("hostname="):
+            return pedaco.split("=", 1)[1]
+    return None
+
+
+def listar_chaves_silver(s3, bucket, inicio, fim, hosts=None, contexto=None):
+    desejados = None if hosts is None else {str(host) for host in hosts}
+    chaves = []
+    paginas = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=SILVER)
+    for pagina in paginas:
+        verificar_prazo(contexto, "listagem da Silver")
+        for item in pagina.get("Contents", []):
+            chave = item["Key"]
+            if not chave.endswith(".csv"):
+                continue
+            if not chave_dentro_janela(chave, inicio, fim):
+                continue
+            if desejados is not None and hostname_da_chave(chave) not in desejados:
+                continue
+            chaves.append(chave)
+    return sorted(chaves)
+
+
+def _baixar_csv_memoria(s3, bucket, chave):
+    resposta = s3.get_object(Bucket=bucket, Key=chave)
+    try:
+        return chave, io.BytesIO(resposta["Body"].read())
+    finally:
+        resposta["Body"].close()
+
+
+def iterar_csvs_s3(s3, bucket, chaves, contexto=None):
+    for posicao in range(0, len(chaves), SILVER_LOTE_DOWNLOADS):
+        verificar_prazo(contexto, "download da Silver")
+        lote = chaves[posicao:posicao + SILVER_LOTE_DOWNLOADS]
+        with ThreadPoolExecutor(max_workers=SILVER_MAX_WORKERS) as pool:
+            resultados = list(pool.map(
+                lambda chave: _baixar_csv_memoria(s3, bucket, chave), lote
+            ))
+        for chave, corpo in resultados:
+            verificar_prazo(contexto, "processamento da Silver")
+            try:
+                yield chave, corpo
+            finally:
+                corpo.close()
+
+
+def chave_cache(nome, extensao):
+    return f"{CACHE_PREFIX}{nome}.{extensao}"
+
+
+def ler_cache_s3(s3, bucket, chave):
+    try:
+        resposta = s3.get_object(Bucket=bucket, Key=chave)
+    except ClientError as erro:
+        codigo = erro.response.get("Error", {}).get("Code")
+        if codigo in ("NoSuchKey", "NotFound", "404"):
+            return None
+        raise
+    corpo = resposta["Body"]
+    try:
+        return corpo.read()
+    finally:
+        corpo.close()
+
+
+def gravar_cache_s3(s3, bucket, chave, corpo):
+    s3.put_object(Bucket=bucket, Key=chave, Body=corpo, ContentType="application/octet-stream")
+
+
+def ler_manifest_cache(s3, bucket, nome):
+    dados = ler_cache_s3(s3, bucket, chave_cache(nome, "json"))
+    if dados is None:
+        return {"chaves": set(), "deltas": []}
+    objeto = json.loads(dados.decode("utf-8"))
+    if isinstance(objeto, list):
+        return {"chaves": set(objeto), "deltas": []}
+    return {
+        "chaves": set(objeto.get("chaves", [])),
+        "deltas": list(objeto.get("deltas", [])),
+    }
+
+
+def gravar_manifest_cache(s3, bucket, nome, chaves, deltas=()):
+    objeto = {"chaves": sorted(chaves), "deltas": list(deltas)}
+    corpo = json.dumps(objeto, ensure_ascii=False).encode("utf-8")
+    gravar_cache_s3(s3, bucket, chave_cache(nome, "json"), corpo)
+
+
+def parquet_para_bytes(df):
+    buffer = io.BytesIO()
+    df.to_parquet(buffer, index=False, compression="snappy")
+    return buffer.getvalue()
+
+
+def ler_parquet_cache(s3, bucket, nome):
+    dados = ler_cache_s3(s3, bucket, chave_cache(nome, "parquet"))
+    if dados is None:
+        return None
+    return pd.read_parquet(io.BytesIO(dados))
+
+
+def gravar_parquet_cache(s3, bucket, nome, df):
+    gravar_cache_s3(s3, bucket, chave_cache(nome, "parquet"), parquet_para_bytes(df))
+
+
+def ler_pickle_cache(s3, bucket, nome):
+    dados = ler_cache_s3(s3, bucket, chave_cache(nome, "pkl.gz"))
+    if dados is None:
+        return None
+    return pickle.loads(gzip.decompress(dados))
+
+
+def gravar_pickle_cache(s3, bucket, nome, objeto):
+    corpo = gzip.compress(pickle.dumps(objeto, protocol=pickle.HIGHEST_PROTOCOL))
+    gravar_cache_s3(s3, bucket, chave_cache(nome, "pkl.gz"), corpo)
+
+
+def _processar_csv_telemetria(corpo, hosts, inicio, agora, permitidas, colunas, chave):
+    partes = []
+    with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
+        for df in pd.read_csv(texto, sep=";", chunksize=50000,
+                              usecols=lambda nome: nome in permitidas,
+                              low_memory=False):
+            if not {"HOSTNAME", "TIMESTAMP"}.issubset(df.columns):
+                raise ValueError(f"CSV sem identificação: {chave}")
+            if hosts is not None:
+                df = df[df["HOSTNAME"].isin(hosts)].copy()
+            if df.empty:
+                continue
+            serie = pd.to_datetime(df["TIMESTAMP"], errors="coerce")
+            if serie.dt.tz is None:
+                serie = serie.dt.tz_localize(ORIGEM, ambiguous="NaT", nonexistent="NaT")
+            else:
+                serie = serie.dt.tz_convert(ORIGEM)
+            df["TIMESTAMP"] = serie.dt.tz_convert(FUSO)
+            df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
+            if df.empty:
+                continue
+            for c in colunas:
+                if c not in df:
+                    df[c] = np.nan
+                df[c] = pd.to_numeric(df[c], errors="coerce")
+                df[c] = df[c].where(np.isfinite(df[c]) & (df[c] >= 0))
+                if c.endswith("_PERCENT"):
+                    df[c] = df[c].where(df[c] <= 100)
+            if "DISCO_USED" in colunas and "DISCO_TOTAL" in df:
+                df["DISCO_USED"] = df["DISCO_USED"].where(
+                    (df["DISCO_TOTAL"] > 0) & (df["DISCO_USED"] <= df["DISCO_TOTAL"]))
+            if "RAM_AVAILABLE" in colunas and "RAM_TOTAL" in df:
+                df["RAM_AVAILABLE"] = df["RAM_AVAILABLE"].where(
+                    (df["RAM_TOTAL"] > 0) & (df["RAM_AVAILABLE"] <= df["RAM_TOTAL"]))
+            partes.append(df[["HOSTNAME", "TIMESTAMP"] + colunas])
+    return partes
+
+
+def carregar_silver_com_cache(s3, bucket, hosts, agora, inicio, colunas, contexto, nome):
+    colunas = list(dict.fromkeys(colunas))
+    chaves = listar_chaves_silver(s3, bucket, inicio, agora, hosts, contexto)
+    manifest = ler_manifest_cache(s3, bucket, nome)
+    novas = [chave for chave in chaves if chave not in manifest["chaves"]]
+    print(f"Silver {nome}: {len(chaves)} CSVs na janela | {len(novas)} novos", flush=True)
+
+    partes = []
+    cache = ler_parquet_cache(s3, bucket, nome)
+    if cache is not None and not cache.empty:
+        partes.append(cache)
+    for delta in manifest["deltas"]:
+        dados = ler_cache_s3(s3, bucket, delta)
+        if dados is not None:
+            partes.append(pd.read_parquet(io.BytesIO(dados)))
+
+    novas_partes = []
+    permitidas = set(["HOSTNAME", "TIMESTAMP"] + colunas)
+    for chave, corpo in iterar_csvs_s3(s3, bucket, novas, contexto):
+        novas_partes.extend(_processar_csv_telemetria(
+            corpo, hosts, inicio, agora, permitidas, colunas, chave
+        ))
+
+    if not partes and not novas_partes:
+        raise ValueError("Nenhum dado Silver encontrado para os hosts do cluster.")
+    df = pd.concat(partes + novas_partes, ignore_index=True)
+    df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
+    df = (df.drop_duplicates(["HOSTNAME", "TIMESTAMP"])
+            .sort_values(["HOSTNAME", "TIMESTAMP"]))
+    for coluna in colunas:
+        if coluna not in df:
+            df[coluna] = np.nan
+    df = df[["HOSTNAME", "TIMESTAMP"] + colunas]
+
+    if novas:
+        deltas = list(manifest["deltas"])
+        if novas_partes:
+            indice = len(deltas) + 1
+            chave_delta = chave_cache(f"{nome}/delta_{indice:06d}", "parquet")
+            gravar_cache_s3(
+                s3, bucket, chave_delta,
+                parquet_para_bytes(pd.concat(novas_partes, ignore_index=True))
+            )
+            deltas.append(chave_delta)
+        gravar_manifest_cache(s3, bucket, nome, chaves, deltas)
+    return df
+
+
+def carregar_silver(s3, bucket, hosts, agora, inicio=None, colunas=None, contexto=None, cache_nome=None):
+    if cache_nome:
+        if inicio is None:
+            inicio = agora - pd.Timedelta(days=45)
+        if colunas is None:
+            colunas = OPERADOR_COLUNAS
+        return carregar_silver_com_cache(
+            s3, bucket, hosts, agora, inicio, colunas, contexto, cache_nome
+        )
     partes = []
     if inicio is None:
         inicio = agora - pd.Timedelta(days=45)
     if colunas is None:
         colunas = COLUNAS
-    paginas = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=SILVER)
-    for pagina in paginas:
-        for item in pagina.get("Contents", []):
-            if not item["Key"].endswith(".csv"):
-                continue
-            corpo = s3.get_object(Bucket=bucket, Key=item["Key"])["Body"]
-            try:
-                with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
-                    for df in pd.read_csv(texto, sep=";", chunksize=50000):
-                        if not {"HOSTNAME", "TIMESTAMP"}.issubset(df.columns):
-                            raise ValueError(f"CSV sem identificação: {item['Key']}")
-                        df = df[df["HOSTNAME"].isin(hosts)].copy()
-                        if df.empty:
-                            continue
-                        df["TIMESTAMP"] = pd.to_datetime(
-                            df["TIMESTAMP"].map(instante), utc=True).dt.tz_convert(FUSO)
-                        df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
-                        for c in colunas:
-                            df[c] = pd.to_numeric(df[c], errors="coerce") if c in df else np.nan
-                            df[c] = df[c].where(np.isfinite(df[c]) & (df[c] >= 0))
-                            if c.endswith("_PERCENT"):
-                                df[c] = df[c].where(df[c] <= 100)
-                        if "DISCO_USED" in colunas and "DISCO_TOTAL" in df:
-                            df["DISCO_USED"] = df["DISCO_USED"].where(
-                                (df["DISCO_TOTAL"] > 0) & (df["DISCO_USED"] <= df["DISCO_TOTAL"]))
-                        if "RAM_AVAILABLE" in colunas and "RAM_TOTAL" in df:
-                            df["RAM_AVAILABLE"] = df["RAM_AVAILABLE"].where(
-                                (df["RAM_TOTAL"] > 0) & (df["RAM_AVAILABLE"] <= df["RAM_TOTAL"]))
-                        partes.append(df[["HOSTNAME", "TIMESTAMP"] + colunas])
-            finally:
-                corpo.close()
+    chaves = listar_chaves_silver(s3, bucket, inicio, agora, hosts, contexto)
+    print(f"Silver: {len(chaves)} CSVs na janela {inicio.date()} a {agora.date()}", flush=True)
+    permitidas = set(["HOSTNAME", "TIMESTAMP"] + colunas)
+    for chave, corpo in iterar_csvs_s3(s3, bucket, chaves, contexto):
+        with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
+            for df in pd.read_csv(texto, sep=";", chunksize=50000,
+                                  usecols=lambda nome: nome in permitidas,
+                                  low_memory=False):
+                if not {"HOSTNAME", "TIMESTAMP"}.issubset(df.columns):
+                    raise ValueError(f"CSV sem identificação: {chave}")
+                if hosts is not None:
+                    df = df[df["HOSTNAME"].isin(hosts)].copy()
+                if df.empty:
+                    continue
+                serie = pd.to_datetime(df["TIMESTAMP"], errors="coerce")
+                if serie.dt.tz is None:
+                    serie = serie.dt.tz_localize(ORIGEM, ambiguous="NaT", nonexistent="NaT")
+                else:
+                    serie = serie.dt.tz_convert(ORIGEM)
+                df["TIMESTAMP"] = serie.dt.tz_convert(FUSO)
+                df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
+                if df.empty:
+                    continue
+                for c in colunas:
+                    if c not in df:
+                        df[c] = np.nan
+                    df[c] = pd.to_numeric(df[c], errors="coerce")
+                    df[c] = df[c].where(np.isfinite(df[c]) & (df[c] >= 0))
+                    if c.endswith("_PERCENT"):
+                        df[c] = df[c].where(df[c] <= 100)
+                if "DISCO_USED" in colunas and "DISCO_TOTAL" in df:
+                    df["DISCO_USED"] = df["DISCO_USED"].where(
+                        (df["DISCO_TOTAL"] > 0) & (df["DISCO_USED"] <= df["DISCO_TOTAL"]))
+                if "RAM_AVAILABLE" in colunas and "RAM_TOTAL" in df:
+                    df["RAM_AVAILABLE"] = df["RAM_AVAILABLE"].where(
+                        (df["RAM_TOTAL"] > 0) & (df["RAM_AVAILABLE"] <= df["RAM_TOTAL"]))
+                partes.append(df[["HOSTNAME", "TIMESTAMP"] + colunas])
     if not partes:
         raise ValueError("Nenhum dado Silver encontrado para os hosts do cluster.")
     df = pd.concat(partes, ignore_index=True)
@@ -223,40 +485,133 @@ def carregar_silver(s3, bucket, hosts, agora, inicio=None, colunas=None):
             .sort_values(["HOSTNAME", "TIMESTAMP"]))
 
 
-def carregar_silver_billing(s3, bucket, agora, inicio=None, colunas=None):
+def _processar_csv_billing(corpo, hosts, inicio, agora, permitidas, colunas, chave):
+    partes = []
+    with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
+        for df in pd.read_csv(texto, sep=";", chunksize=50000,
+                              usecols=lambda nome: nome in permitidas,
+                              low_memory=False):
+            if not {"HOSTNAME", "TIMESTAMP"}.issubset(df.columns):
+                continue
+            if hosts is not None:
+                df = df[df["HOSTNAME"].isin(hosts)].copy()
+            if df.empty:
+                continue
+            df = df.copy()
+            serie = pd.to_datetime(df["TIMESTAMP"], errors="coerce")
+            if serie.dt.tz is None:
+                serie = serie.dt.tz_localize(ORIGEM, ambiguous="NaT", nonexistent="NaT")
+            else:
+                serie = serie.dt.tz_convert(ORIGEM)
+            df["TIMESTAMP"] = serie.dt.tz_convert(FUSO)
+            df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
+            if df.empty:
+                continue
+            for c in colunas + ["EMPRESA_ID"]:
+                if c not in df:
+                    df[c] = np.nan
+                df[c] = pd.to_numeric(df[c], errors="coerce")
+                df[c] = df[c].where(np.isfinite(df[c]) & (df[c] >= 0))
+                if c.endswith("_PERCENT"):
+                    df[c] = df[c].where(df[c] <= 100)
+            partes.append(df[["HOSTNAME", "TIMESTAMP"] + colunas + ["EMPRESA_ID"]])
+    return partes
+
+
+def carregar_silver_billing_com_cache(s3, bucket, hosts, agora, inicio, colunas, contexto, nome):
+    chaves = listar_chaves_silver(s3, bucket, inicio, agora, hosts, contexto)
+    manifest = ler_manifest_cache(s3, bucket, nome)
+    novas = [chave for chave in chaves if chave not in manifest["chaves"]]
+    print(f"Silver {nome}: {len(chaves)} CSVs na janela | {len(novas)} novos", flush=True)
+
+    partes = []
+    cache = ler_parquet_cache(s3, bucket, nome)
+    if cache is not None and not cache.empty:
+        partes.append(cache)
+    for delta in manifest["deltas"]:
+        dados = ler_cache_s3(s3, bucket, delta)
+        if dados is not None:
+            partes.append(pd.read_parquet(io.BytesIO(dados)))
+
+    novas_partes = []
+    permitidas = set(["HOSTNAME", "TIMESTAMP", "EMPRESA_ID"] + colunas)
+    for chave, corpo in iterar_csvs_s3(s3, bucket, novas, contexto):
+        novas_partes.extend(_processar_csv_billing(
+            corpo, hosts, inicio, agora, permitidas, colunas, chave
+        ))
+
+    if not partes and not novas_partes:
+        raise ValueError("Nenhum dado Silver encontrado para billing.")
+    df = pd.concat(partes + novas_partes, ignore_index=True)
+    df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
+    if hosts is not None:
+        df = df[df["HOSTNAME"].astype(str).isin({str(host) for host in hosts})].copy()
+    df = (df.drop_duplicates(["HOSTNAME", "TIMESTAMP"])
+            .sort_values(["HOSTNAME", "TIMESTAMP"]))
+    for coluna in colunas + ["EMPRESA_ID"]:
+        if coluna not in df:
+            df[coluna] = np.nan
+    df = df[["HOSTNAME", "TIMESTAMP"] + colunas + ["EMPRESA_ID"]]
+
+    if novas:
+        deltas = list(manifest["deltas"])
+        if novas_partes:
+            indice = len(deltas) + 1
+            chave_delta = chave_cache(f"{nome}/delta_{indice:06d}", "parquet")
+            gravar_cache_s3(
+                s3, bucket, chave_delta,
+                parquet_para_bytes(pd.concat(novas_partes, ignore_index=True))
+            )
+            deltas.append(chave_delta)
+        gravar_manifest_cache(s3, bucket, nome, chaves, deltas)
+    return df
+
+
+def carregar_silver_billing(s3, bucket, agora, inicio=None, colunas=None,
+                            hosts=None, contexto=None, cache_nome=None):
+    if cache_nome:
+        if inicio is None:
+            inicio = agora - pd.Timedelta(days=45)
+        if colunas is None:
+            colunas = COLUNAS
+        return carregar_silver_billing_com_cache(
+            s3, bucket, hosts, agora, inicio, colunas, contexto, cache_nome
+        )
+
     partes = []
     if inicio is None:
         inicio = agora - pd.Timedelta(days=45)
     if colunas is None:
         colunas = COLUNAS
 
-    paginas = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=SILVER)
-    for pagina in paginas:
-        for item in pagina.get("Contents", []):
-            if not item["Key"].endswith(".csv"):
-                continue
-            corpo = s3.get_object(Bucket=bucket, Key=item["Key"])["Body"]
-            try:
-                with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
-                    for df in pd.read_csv(texto, sep=";", chunksize=50000):
-                        if not {"HOSTNAME", "TIMESTAMP"}.issubset(df.columns):
-                            continue
-                        df = df.copy()
-                        df["TIMESTAMP"] = pd.to_datetime(df["TIMESTAMP"].map(instante), utc=True).dt.tz_convert(FUSO)
-                        df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
-                        if df.empty:
-                            continue
-                        for c in colunas:
-                            df[c] = pd.to_numeric(df[c], errors="coerce") if c in df else np.nan
-                            df[c] = df[c].where(np.isfinite(df[c]) & (df[c] >= 0))
-                            if c.endswith("_PERCENT"):
-                                df[c] = df[c].where(df[c] <= 100)
-                        colunas_saida = ["HOSTNAME", "TIMESTAMP"] + colunas
-                        if "EMPRESA_ID" in df.columns:
-                            colunas_saida.append("EMPRESA_ID")
-                        partes.append(df[colunas_saida])
-            finally:
-                corpo.close()
+    chaves = listar_chaves_silver(s3, bucket, inicio, agora, hosts, contexto)
+    print(f"Silver billing: {len(chaves)} CSVs na janela {inicio.date()} a {agora.date()}", flush=True)
+    permitidas = set(["HOSTNAME", "TIMESTAMP", "EMPRESA_ID"] + colunas)
+    for chave, corpo in iterar_csvs_s3(s3, bucket, chaves, contexto):
+        with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
+            for df in pd.read_csv(texto, sep=";", chunksize=50000,
+                                  usecols=lambda nome: nome in permitidas,
+                                  low_memory=False):
+                if not {"HOSTNAME", "TIMESTAMP"}.issubset(df.columns):
+                    continue
+                df = df.copy()
+                serie = pd.to_datetime(df["TIMESTAMP"], errors="coerce")
+                if serie.dt.tz is None:
+                    serie = serie.dt.tz_localize(ORIGEM, ambiguous="NaT", nonexistent="NaT")
+                else:
+                    serie = serie.dt.tz_convert(ORIGEM)
+                df["TIMESTAMP"] = serie.dt.tz_convert(FUSO)
+                df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
+                if df.empty:
+                    continue
+                for c in colunas + ["EMPRESA_ID"]:
+                    if c not in df:
+                        df[c] = np.nan
+                    df[c] = pd.to_numeric(df[c], errors="coerce")
+                    df[c] = df[c].where(np.isfinite(df[c]) & (df[c] >= 0))
+                    if c.endswith("_PERCENT"):
+                        df[c] = df[c].where(df[c] <= 100)
+                partes.append(df[["HOSTNAME", "TIMESTAMP"] + colunas + ["EMPRESA_ID"]])
 
     if not partes:
         raise ValueError("Nenhum dado Silver encontrado para billing.")
@@ -287,7 +642,12 @@ def carregar_silver_billing_local(agora, inicio=None, colunas=None):
             continue
 
         df = df.copy()
-        df["TIMESTAMP"] = pd.to_datetime(df["TIMESTAMP"].map(instante), utc=True).dt.tz_convert(FUSO)
+        serie = pd.to_datetime(df["TIMESTAMP"], errors="coerce")
+        if serie.dt.tz is None:
+            serie = serie.dt.tz_localize(ORIGEM, ambiguous="NaT", nonexistent="NaT")
+        else:
+            serie = serie.dt.tz_convert(ORIGEM)
+        df["TIMESTAMP"] = serie.dt.tz_convert(FUSO)
         df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
         if df.empty:
             continue
@@ -528,20 +888,22 @@ def montar_no_operador(s3, bucket, g, host, cluster_id, limites, agora, hoje, se
 
 
 # 9. EXECUÇÃO: publica somente o contrato consumido pela dashboard atual.
-def executar():
+def executar(contexto=None):
+    verificar_prazo(contexto, "início do gestor")
     if not 0 < PASSO <= 300 or 3600 % PASSO or not 0 < COBERTURA <= 1:
         raise ValueError("COLETA_SEGUNDOS deve dividir 3600; cobertura deve estar entre 0 e 1.")
-    bucket = os.environ["BUCKET_NAME"]
+    bucket = BUCKET_NAME
     cluster_id = int(os.environ["GESTOR_CLUSTER_ID"])
     if cluster_id <= 0:
         raise ValueError("GESTOR_CLUSTER_ID inválido.")
     hosts = buscar_hosts(cluster_id)
     if not hosts:
         raise ValueError("Cluster sem nodes cadastrados.")
-    s3 = boto3.client("s3", region_name=os.getenv("AWS_REGION", os.getenv("REGION_NAME", "us-east-1")))
+    s3 = boto3.client("s3", region_name=REGIAO)
     agora = pd.Timestamp.now(tz=FUSO)
     bucket_silver = bucket
-    df = carregar_silver(s3, bucket_silver, hosts, agora)
+    df = carregar_silver(s3, bucket_silver, hosts, agora, contexto=contexto,
+                         cache_nome="telemetria_45d")
     if df.empty:
         raise ValueError("Silver sem leituras válidas no período; publicação cancelada.")
     hoje = agora.normalize()
@@ -566,14 +928,14 @@ def executar():
 
 def lambda_handler(event, context):
     """Entrada da Lambda; a execução é acionada externamente."""
-    for variavel in ("BUCKET_NAME", "GESTOR_CLUSTER_ID", "HOSTNAMES", "DISCO_VOLUME"):
+    for variavel in ("GESTOR_CLUSTER_ID", "HOSTNAMES", "DISCO_VOLUME"):
         if not os.getenv(variavel):
             raise ValueError(f"Configure a variável {variavel} na Lambda.")
-    return executar()
+    return executar(context)
 
 
 # ETL de categorização de anomalias.
-MODELO_VERSAO = os.getenv("MODELO_VERSAO", "v1")
+MODELO_VERSAO = "v1"
 LIMIAR_Z = 3.0
 PISO_MAD = 0.5
 
@@ -647,10 +1009,7 @@ def arquivos_modelo(nome):
     if os.path.exists(caminho) and os.path.getsize(caminho) > 0:
         return caminho
 
-    bucket = os.getenv("BUCKET_NAME")
-
-    if not bucket:
-        raise ValueError("A variável BUCKET_NAME não foi configurada.")
+    bucket = BUCKET_NAME
 
     from config_aws import s3_client
 
@@ -1269,7 +1628,7 @@ def ler_json_com_etag(chave, padrao):
 
     try:
         resposta = s3_client.get_object(
-            Bucket=os.getenv("BUCKET_NAME"),
+            Bucket=BUCKET_NAME,
             Key=chave,
         )
 
@@ -1315,7 +1674,7 @@ def atualizar_historico_interpretacao(novos):
     fins = [fim for fim in fins if not pd.isna(fim)]
     referencia = max(fins) if fins else pd.Timestamp.now(tz=FUSO)
 
-    bucket = os.getenv("BUCKET_NAME")
+    bucket = BUCKET_NAME
 
     for _ in range(3):
         historico, etag = ler_json_com_etag(
@@ -1516,7 +1875,8 @@ def dados_dash(historico, nos=None):
     }
 
 
-def processar_categorizacao():
+def processar_categorizacao(contexto=None):
+    verificar_prazo(contexto, "início da categorização")
     from config_aws import s3_client
 
     modelo, baseline = baixar_arquivos_modelo()
@@ -1526,9 +1886,7 @@ def processar_categorizacao():
     hosts = [no["hostname"] for no in nos]
     mapa_nos = {no["hostname"]: no for no in nos}
 
-    bucket = os.getenv("BUCKET_NAME")
-    if not bucket:
-        raise ValueError("A variável BUCKET_NAME não foi configurada.")
+    bucket = BUCKET_NAME
 
     agora = pd.Timestamp.now(tz=FUSO)
     inicio = agora - timedelta(hours=HORAS_JANELA)
@@ -1541,6 +1899,7 @@ def processar_categorizacao():
         agora,
         inicio=inicio,
         colunas=features,
+        contexto=contexto,
     )
 
     relatorio = executar_interpretacao(
@@ -1587,40 +1946,33 @@ def processar_categorizacao():
 
 
 def lambda_handler_categorizacao(event, context):
-    if not os.getenv("BUCKET_NAME"):
-        raise ValueError("Configure a variável BUCKET_NAME na Lambda.")
-
-    return processar_categorizacao()
+    return processar_categorizacao(context)
 
 
-def executar_categorizacao():
-    return processar_categorizacao()
+def executar_categorizacao(contexto=None):
+    return processar_categorizacao(contexto)
 
 
 # ETL do analista.
-# os.getenv("NOME", "padrao") devolve o valor da variável de ambiente ou o
-# padrão informado. Assim o script funciona sem configuração obrigatória.
-GOLD_ANALISTA = os.getenv("S3_KEY", "03-gold/analista").rstrip("/")
+GOLD_ANALISTA = "03-gold/analista"
 
 # Quantas semanas aparecem no gráfico. 24 semanas ~ 6 meses.
-SEMANAS = int(os.getenv("ANALISTA_SEMANAS", "24"))
+SEMANAS = 24
 
 # A página compara o semestre atual com o anterior. Ler 48 semanas dobra o volume
-# de arquivos, então esse trecho é opcional: "1" liga, "0" desliga (padrão).
-CARREGAR_ANTERIOR = os.getenv("ANALISTA_CARREGAR_ANTERIOR", "0") == "1"
+# de arquivos, então esse trecho fica desligado por padrão.
+CARREGAR_ANTERIOR = False
 
 # Regras de negócio usadas pelo JSON e pela página, para que os dois falem a
 # mesma língua (o front usa os mesmos limites para desenhar os pontos).
-LIMITE_PICO = float(os.getenv("ANALISTA_LIMITE_PICO", "80"))    # acima disto é "pico".
-LIMITE_RESIDUO = float(os.getenv("ANALISTA_LIMITE_RESIDUO", "5"))  # acima disto é "anomalia".
+LIMITE_PICO = 80.0    # acima disto é "pico".
+LIMITE_RESIDUO = 5.0  # acima disto é "anomalia".
 MAX_ANOMALIAS = 3        # a página destaca no máximo 3 anomalias por componente.
 MAX_PONTOS_CORRELACAO = 120  # a página desenha no máximo 120 pontos no dispersão.
 
-# "MODO_LOCAL=1" faz a ETL ler uma pasta do computador em vez do S3.
-# Serve para testar e aprender sem credenciais da AWS.
-# O padrão é "0" (produção/Lambda), para não ler disco sem querer. Quem quiser
-# testar sem AWS deve ligar explicitamente: $env:MODO_LOCAL="1".
-MODO_LOCAL = os.getenv("MODO_LOCAL", "0") == "1"
+# MODO_LOCAL faz a ETL ler uma pasta do computador em vez do S3; fica desligado
+# para não ler disco sem querer.
+MODO_LOCAL = False
 
 
 def caminho_local(valor):
@@ -1628,7 +1980,7 @@ def caminho_local(valor):
 
     Isso evita um erro comum: executar o script da raiz do projeto e o Python
     procurar "silver_local" na raiz, em vez de dentro de captura-de-dados.
-    Se a variável de ambiente já vier com um caminho absoluto, mantemos ele.
+    Se o valor já for um caminho absoluto, mantemos ele.
     """
     caminho = Path(valor).expanduser()       # expanduser resolve o "~" da casa.
     if not caminho.is_absolute():            # relativo: usa a pasta do script.
@@ -1636,8 +1988,8 @@ def caminho_local(valor):
     return str(caminho.resolve())            # resolve tira os ".." e deixa completo.
 
 
-SILVER_LOCAL_DIR = caminho_local(os.getenv("SILVER_LOCAL_DIR", "silver_local"))
-GOLD_LOCAL_DIR = caminho_local(os.getenv("GOLD_LOCAL_DIR", "gold_local"))
+SILVER_LOCAL_DIR = caminho_local("silver_local")
+GOLD_LOCAL_DIR = caminho_local("gold_local")
 
 # Cada componente do gráfico é identificado por uma chave curta ("cpu") e pelo
 # nome da coluna correspondente no CSV ("CPU_PERCENT").
@@ -1682,11 +2034,6 @@ def buscar_hosts_analista(cluster_id):
          modo usado na Lambda.
       2. MySQL (tabela node) -> modo usado rodando na EC2/servidor.
     """
-    # No modo local sem HOSTNAMES, devolvemos None e o script aceita qualquer
-    # hostname que aparecer nos CSVs (útil para testar com dados de exemplo).
-    if MODO_LOCAL and not os.getenv("HOSTNAMES"):
-        return None
-
     if os.getenv("HOSTNAMES"):
         # json.loads converte o texto '["a","b"]' em uma lista Python ["a","b"].
         hosts = json.loads(os.environ["HOSTNAMES"])
@@ -1841,6 +2188,7 @@ def novo_acumulador():
         # Somas e contagens por semana e por componente.
         # Formato: {semana: {"CPU_PERCENT_soma": ..., "CPU_PERCENT_n": ...}}
         "semanas": {},
+        "dias": {},
 
         # Um histograma por componente: quantas amostras caíram em cada balde
         # de 0,1 ponto percentual. np.zeros(criar) preenche tudo com zero.
@@ -1873,36 +2221,36 @@ def garantir_host(acumuladores, host):
     return acumuladores[host]
 
 
+def acumular_resumo(acumulador, grupo, chave, destino):
+    resumo = acumulador[destino].setdefault(chave, {})
+    for coluna in COMPONENTES.values():
+        serie = grupo[coluna].dropna()
+        if serie.empty:
+            continue
+        resumo[coluna + "_soma"] = resumo.get(coluna + "_soma", 0.0) + float(serie.sum())
+        resumo[coluna + "_n"] = resumo.get(coluna + "_n", 0) + len(serie)
+        posicao = serie.idxmax()
+        maximo = float(serie.loc[posicao])
+        momento = grupo.loc[posicao, "TIMESTAMP"]
+        guardado = resumo.get(coluna + "_max")
+        if guardado is None or pd.isna(guardado) or maximo > guardado:
+            resumo[coluna + "_max"] = maximo
+            resumo[coluna + "_max_ts"] = momento
+
+
 def acumular_semanas(acumulador, df):
     """Soma, conta e guarda o máximo de cada componente por semana.
 
     O máximo semanal é necessário para comparar o maior pico do período atual
     com o do período anterior sem precisar reler os CSVs.
     """
-    # groupby(["HOSTNAME", "SEMANA"]) percorre a tabela em blocos: cada bloco
-    # reúne as linhas de um node em uma semana. "para cada (host, semana)".
     for (_host, semana), grupo in df.groupby(["HOSTNAME", "SEMANA"]):
-        # setdefault cria a semana com um dicionário vazio se ainda não existir.
-        resumo = acumulador["semanas"].setdefault(semana, {})
+        acumular_resumo(acumulador, grupo, semana, "semanas")
 
-        for coluna in COMPONENTES.values():   # .values() percorre só os valores.
-            serie = grupo[coluna].dropna()
-            if serie.empty:
-                continue
 
-            resumo[coluna + "_soma"] = resumo.get(coluna + "_soma", 0.0) + float(serie.sum())
-            resumo[coluna + "_n"] = resumo.get(coluna + "_n", 0) + len(serie)
-
-            # Máximo da semana e o instante em que ele aconteceu.
-            posicao = serie.idxmax()                  # índice da maior amostra.
-            maximo = float(serie.loc[posicao])
-            momento = grupo.loc[posicao, "TIMESTAMP"]
-            guardado = resumo.get(coluna + "_max")
-
-            # Só substitui se o máximo desta parte do arquivo for maior.
-            if guardado is None or pd.isna(guardado) or maximo > guardado:
-                resumo[coluna + "_max"] = maximo
-                resumo[coluna + "_max_ts"] = momento
+def acumular_dias(acumulador, df):
+    for (_host, dia), grupo in df.groupby(["HOSTNAME", "DIA"]):
+        acumular_resumo(acumulador, grupo, dia, "dias")
 
 
 def acumular_histograma(acumulador, df):
@@ -1958,6 +2306,96 @@ def acumular_correlacao(acumulador, df):
             )
 
 
+def mesclar_resumo(destino, origem, chave_destino):
+    resumo = destino.setdefault(chave_destino, {})
+    for chave, valor in origem.items():
+        if chave.endswith("_soma") or chave.endswith("_n"):
+            resumo[chave] = resumo.get(chave, 0) + valor
+        elif chave.endswith("_max"):
+            atual = resumo.get(chave)
+            if atual is None or pd.isna(atual) or valor > atual:
+                resumo[chave] = valor
+                resumo[chave + "_ts"] = origem.get(chave + "_ts")
+        elif chave.endswith("_max_ts"):
+            continue
+        else:
+            resumo[chave] = valor
+
+
+def mesclar_acumulador(destino, origem):
+    for chave, contagens in origem.get("histograma", {}).items():
+        destino["histograma"][chave] = destino["histograma"].get(
+            chave, np.zeros_like(contagens)
+        ) + contagens
+    for chave, eventos in origem.get("picos", {}).items():
+        destino["picos"].setdefault(chave, []).extend(eventos)
+    for chave in ("n", "sx", "sy", "sxx", "syy", "sxy"):
+        destino["correlacao"][chave] += origem.get("correlacao", {}).get(chave, 0)
+    destino["pontos"].extend(origem.get("pontos", []))
+    if len(destino["pontos"]) > MAX_PONTOS_CORRELACAO:
+        destino["pontos"] = destino["pontos"][:MAX_PONTOS_CORRELACAO]
+    destino["amostras"] += int(origem.get("amostras", 0))
+    maior = origem.get("ultima_leitura")
+    if maior is not None and (destino["ultima_leitura"] is None or maior > destino["ultima_leitura"]):
+        destino["ultima_leitura"] = maior
+
+
+def reconstruir_acumulador(diario):
+    reconstruido = novo_acumulador()
+    for diario_host in diario.get("dias", {}).values():
+        mesclar_acumulador(reconstruido, diario_host)
+    reconstruido["dias"] = diario.get("dias", {})
+    return reconstruido
+
+
+def mesclar_dia(destino, origem):
+    mesclar_acumulador(destino, origem)
+    for dia, resumo in origem.get("semanas", {}).items():
+        mesclar_resumo(destino["semanas"], resumo, dia)
+
+
+def mesclar_dias(destino, origem):
+    for host, diario in origem.items():
+        atual = destino.setdefault(host, novo_acumulador())
+        for dia, diario_dia in diario.get("dias", {}).items():
+            if dia in atual["dias"]:
+                mesclar_dia(atual["dias"][dia], diario_dia)
+            else:
+                atual["dias"][dia] = diario_dia
+        destino[host] = reconstruir_acumulador(atual)
+
+
+def semana_do_dia(dia):
+    dia = pd.Timestamp(dia)
+    return dia.normalize() - pd.to_timedelta(dia.dayofweek, unit="D")
+
+
+def acumuladores_de_dias(dias_por_host, inicio, fim, recortes_config):
+    finais = {}
+    recortes = {chave: {} for chave in recortes_config}
+    inicio_dia = pd.Timestamp(inicio).normalize()
+    fim_dia = pd.Timestamp(fim).normalize()
+    for host, diario_host in dias_por_host.items():
+        atual = novo_acumulador()
+        por_recorte = {chave: novo_acumulador() for chave in recortes_config}
+        for dia, diario in sorted(diario_host.get("dias", {}).items(),
+                                  key=lambda item: pd.Timestamp(item[0])):
+            dia_ts = pd.Timestamp(dia)
+            if dia_ts < inicio_dia or dia_ts > fim_dia:
+                continue
+            mesclar_acumulador(atual, diario)
+            resumo_dia = next(iter(diario.get("semanas", {}).values()), {})
+            mesclar_resumo(atual["semanas"], resumo_dia, semana_do_dia(dia_ts))
+            for chave, (corte, _) in recortes_config.items():
+                if dia_ts >= pd.Timestamp(corte).normalize():
+                    mesclar_acumulador(por_recorte[chave], diario)
+        finais[host] = atual
+        for chave, acumulador in por_recorte.items():
+            if acumulador["amostras"]:
+                recortes[chave][host] = acumulador
+    return finais, recortes
+
+
 # ---------------------------------------------------------------------------
 # 4. LEITURA DA SILVER
 # ---------------------------------------------------------------------------
@@ -1977,11 +2415,12 @@ def preparar_chunk(df, hosts, inicio, fim):
     # .copy() cria uma tabela própria, para podermos alterar sem avisos do pandas.
     df = df.copy()
 
-    # map(instante) aplica a função a cada valor da coluna. O 'utc=True' garante
-    # que o resultado tenha fuso; depois convertemos tudo para FUSO.
-    df["TIMESTAMP"] = pd.to_datetime(
-        df["TIMESTAMP"].map(instante), utc=True
-    ).dt.tz_convert(FUSO)
+    serie = pd.to_datetime(df["TIMESTAMP"], errors="coerce")
+    if serie.dt.tz is None:
+        serie = serie.dt.tz_localize(ORIGEM, ambiguous="NaT", nonexistent="NaT")
+    else:
+        serie = serie.dt.tz_convert(ORIGEM)
+    df["TIMESTAMP"] = serie.dt.tz_convert(FUSO)
 
     # between(inicio, fim) mantém somente a janela de análise.
     df = df[df["TIMESTAMP"].between(inicio, fim)].copy()
@@ -2008,6 +2447,7 @@ def preparar_chunk(df, hosts, inicio, fim):
 
     # Semanas ISO começam na segunda-feira. dayofweek devolve 0 (segunda) a 6.
     # normalize() zera horas/minutos/segundos, deixando apenas a data.
+    df["DIA"] = df["TIMESTAMP"].dt.normalize()
     df["SEMANA"] = df["TIMESTAMP"].dt.normalize() - pd.to_timedelta(
         df["TIMESTAMP"].dt.dayofweek, unit="D"
     )
@@ -2058,45 +2498,97 @@ def processar_chunk(df, hosts, inicio, fim, acumuladores, *, inicio_atual=None, 
     return int(len(df))
 
 
-def ler_silver_s3(s3, bucket, hosts, inicio, fim, acumuladores, *, inicio_atual=None, recortes=None):
-    """Percorre os CSVs da Silver no S3 e alimenta os acumuladores."""
+def ler_silver_s3_com_cache(s3, bucket, hosts, inicio, fim, acumuladores,
+                            recortes, contexto, nome):
+    chaves = listar_chaves_silver(s3, bucket, inicio, fim, hosts, contexto)
+    manifest = ler_manifest_cache(s3, bucket, nome)
+    cache = ler_pickle_cache(s3, bucket, nome) or {"dias": {}}
+    dias = cache.get("dias", {})
+    for delta in manifest["deltas"]:
+        dados = ler_cache_s3(s3, bucket, delta)
+        if dados is not None:
+            mesclar_dias(dias, pickle.loads(gzip.decompress(dados)).get("dias", {}))
+    novas = [chave for chave in chaves if chave not in manifest["chaves"]]
+    print(f"Silver {nome}: {len(chaves)} CSVs na janela | {len(novas)} novos", flush=True)
+
     lidos = 0
-    ignorados = 0
+    novos_dias = {}
+    permitidas = set(["HOSTNAME", "TIMESTAMP"] + COLUNAS_ANALISTA)
+    for chave, corpo in iterar_csvs_s3(s3, bucket, novas, contexto):
+        with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
+            for parte in pd.read_csv(texto, sep=";", chunksize=50000,
+                                     usecols=lambda nome_coluna: nome_coluna in permitidas,
+                                     low_memory=False):
+                parte = preparar_chunk(parte, hosts, inicio, fim)
+                if parte.empty:
+                    continue
+                lidos += int(len(parte))
+                for (host, dia), grupo in parte.groupby(["HOSTNAME", "DIA"]):
+                    diario = novos_dias.setdefault(host, novo_acumulador())
+                    diario_dia = diario["dias"].setdefault(dia, novo_acumulador())
+                    acumular_resumo(diario_dia, grupo, dia, "semanas")
+                    acumular_picos(diario_dia, grupo)
+                    acumular_telemetria(diario_dia, grupo)
 
-    # paginate lista o bucket em páginas: o S3 nunca devolve tudo de uma vez.
-    paginas = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=SILVER)
+    if novos_dias:
+        mesclar_dias(dias, novos_dias)
 
-    for pagina in paginas:
-        # .get("Contents", []) evita KeyError quando a "pasta" está vazia.
-        for item in pagina.get("Contents", []):
-            chave = item["Key"]
-            if not chave.endswith(".csv"):
-                continue
+    if hosts is not None:
+        permitidos_hosts = {str(host) for host in hosts}
+        dias = {host: resumo for host, resumo in dias.items()
+                if str(host) in permitidos_hosts}
 
-            # Pula arquivos cuja data no caminho está fora da janela.
-            # Comparamos apenas a data (.date()) para não misturar fuso horário.
-            data = data_da_chave(chave)
-            if data is not None and data.date() < inicio.date():
-                ignorados += 1
-                continue
+    inicio_dia = pd.Timestamp(inicio).normalize()
+    fim_dia = pd.Timestamp(fim).normalize()
+    for host in list(dias):
+        diario = dias[host]
+        diario["dias"] = {
+            dia: resumo for dia, resumo in diario.get("dias", {}).items()
+            if inicio_dia <= pd.Timestamp(dia) <= fim_dia
+        }
+        dias[host] = reconstruir_acumulador(diario)
+        if not dias[host]["dias"] and dias[host]["amostras"] == 0:
+            del dias[host]
 
-            corpo = s3.get_object(Bucket=bucket, Key=chave)["Body"]
-            try:
-                # TextIOWrapper transforma bytes em texto; utf-8-sig remove o BOM
-                # (aquele caractere invisível que o Excel coloca no começo).
-                with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
-                    # chunksize limita quantas linhas ficam na memória por vez.
-                    for df in pd.read_csv(texto, sep=";", chunksize=50000):
-                        lidos += processar_chunk(
-                            df, hosts, inicio, fim, acumuladores,
-                            inicio_atual=inicio_atual, recortes=recortes
-                        )
-            finally:
-                # close() libera a conexão HTTP, mesmo se o CSV estiver corrompido.
-                corpo.close()
+    if novas:
+        deltas = list(manifest["deltas"])
+        if novos_dias:
+            indice = len(deltas) + 1
+            nome_delta = f"{nome}/delta_{indice:06d}"
+            gravar_pickle_cache(s3, bucket, nome_delta, {"dias": novos_dias})
+            deltas.append(chave_cache(nome_delta, "pkl.gz"))
+        gravar_manifest_cache(s3, bucket, nome, chaves, deltas)
 
-    print(f"Silver (S3): {lidos} linhas válidas | {ignorados} arquivos fora da janela")
-    return lidos, ignorados
+    finais, recortes_calculados = acumuladores_de_dias(dias, inicio, fim, recortes)
+    acumuladores.clear()
+    acumuladores.update(finais)
+    for chave, (corte, _) in list(recortes.items()):
+        recortes[chave] = (corte, recortes_calculados.get(chave, {}))
+    print(f"Silver analista: {lidos} linhas novas | {len(acumuladores)} nodes", flush=True)
+    return lidos, 0
+
+
+def ler_silver_s3(s3, bucket, hosts, inicio, fim, acumuladores, *, inicio_atual=None, recortes=None, contexto=None, cache_nome=None):
+    if cache_nome:
+        return ler_silver_s3_com_cache(
+            s3, bucket, hosts, inicio, fim, acumuladores,
+            recortes or {}, contexto, cache_nome
+        )
+    lidos = 0
+    chaves = listar_chaves_silver(s3, bucket, inicio, fim, hosts, contexto)
+    print(f"Silver analista: {len(chaves)} CSVs na janela {inicio.date()} a {fim.date()}", flush=True)
+    permitidas = set(["HOSTNAME", "TIMESTAMP"] + COLUNAS_ANALISTA)
+    for chave, corpo in iterar_csvs_s3(s3, bucket, chaves, contexto):
+        with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
+            for df in pd.read_csv(texto, sep=";", chunksize=50000,
+                                  usecols=lambda nome: nome in permitidas,
+                                  low_memory=False):
+                lidos += processar_chunk(
+                    df, hosts, inicio, fim, acumuladores,
+                    inicio_atual=inicio_atual, recortes=recortes
+                )
+    print(f"Silver (S3): {lidos} linhas válidas", flush=True)
+    return lidos, 0
 
 
 def ler_silver_local(hosts, inicio, fim, acumuladores, *, inicio_atual=None, recortes=None):
@@ -2529,12 +3021,12 @@ def montar_comparacao(acumulador, semanas_datas, semanas_anteriores):
       - series: média semanal do período anterior (a linha tracejada do gráfico);
       - variacao_percentual: diferença relativa entre as médias.
 
-    Só existe resultado quando ANALISTA_CARREGAR_ANTERIOR=1 e há dados antigos.
+    Só existe resultado quando CARREGAR_ANTERIOR está ligado e há dados antigos.
     """
     if not CARREGAR_ANTERIOR:
         return {
             "disponivel": False,
-            "motivo": "Período anterior não carregado (defina ANALISTA_CARREGAR_ANTERIOR=1).",
+            "motivo": "Período anterior não carregado (CARREGAR_ANTERIOR desligado).",
         }
 
     atual = {}
@@ -2646,8 +3138,9 @@ def gravar_json(destino, dados):
     return f"s3://{bucket}/{chave}"
 
 
-def executar_analista():
+def executar_analista(contexto=None):
     """Fluxo principal da ETL."""
+    verificar_prazo(contexto, "início do analista")
     # Validações de configuração antes de qualquer trabalho pesado.
     if not 0 < PASSO <= 300 or 3600 % PASSO:
         raise ValueError("COLETA_SEGUNDOS deve estar entre 1 e 300 e dividir 3600.")
@@ -2685,13 +3178,14 @@ def executar_analista():
             hosts, inicio, agora, acumuladores, inicio_atual=inicio_atual, recortes=recortes
         )
     else:
-        bucket = os.environ["BUCKET_NAME"]
-        regiao = os.getenv("AWS_REGION", os.getenv("REGION_NAME", "us-east-1"))
+        bucket = BUCKET_NAME
+        regiao = REGIAO
         s3 = boto3.client("s3", region_name=regiao)
         bucket_silver = bucket
         lidos, ignorados = ler_silver_s3(
             s3, bucket_silver, hosts, inicio, agora, acumuladores,
-            inicio_atual=inicio_atual, recortes=recortes
+            inicio_atual=inicio_atual, recortes=recortes, contexto=contexto,
+            cache_nome="analista_dias"
         )
 
     if not acumuladores:
@@ -2717,7 +3211,7 @@ def executar_analista():
     ]
     if not CARREGAR_ANTERIOR:
         avisos.append(
-            "Comparação com o período anterior desligada (ANALISTA_CARREGAR_ANTERIOR=0)."
+            "Comparação com o período anterior desligada (CARREGAR_ANTERIOR=0)."
         )
 
     painel = {
@@ -2755,20 +3249,14 @@ def executar_analista():
 
 def lambda_handler_analista(event, context):
     """Entrada usada quando a ETL roda como função Lambda."""
-    if MODO_LOCAL:
-        return executar_analista()
-
     # Verifica as variáveis obrigatórias antes de tentar acessar a AWS.
-    if not os.getenv("BUCKET_NAME"):
-        raise ValueError("Configure a variável BUCKET_NAME na Lambda.")
-
     if not os.getenv("ANALISTA_CLUSTER_ID") and not os.getenv("GESTOR_CLUSTER_ID"):
         raise ValueError("Configure ANALISTA_CLUSTER_ID (ou GESTOR_CLUSTER_ID).")
 
     if not os.getenv("DB_HOST") and not os.getenv("HOSTNAMES"):
         raise ValueError("Configure HOSTNAMES (ou as variáveis do MySQL).")
 
-    return executar_analista()
+    return executar_analista(context)
 
 
 def telemetria_recente_operador(g, agora):
@@ -2803,7 +3291,8 @@ def telemetria_recente_operador(g, agora):
     }
 
 
-def executar_operador():
+def executar_operador(contexto=None):
+    verificar_prazo(contexto, "início do operador")
     if not 0 < PASSO <= 300 or 3600 % PASSO or not 0 < COBERTURA <= 1:
         raise ValueError("COLETA_SEGUNDOS deve dividir 3600; cobertura deve estar entre 0 e 1.")
     if not 0 <= OPERADOR_LIMITE_ATENCAO < OPERADOR_LIMITE_CRITICO <= 100:
@@ -2815,13 +3304,14 @@ def executar_operador():
     if not catalogo:
         raise ValueError("Nenhum node cadastrado para a empresa informada.")
 
-    bucket = os.environ["BUCKET_NAME"]
-    s3 = boto3.client("s3", region_name=os.getenv("AWS_REGION", os.getenv("REGION_NAME", "us-east-1")))
+    bucket = BUCKET_NAME
+    s3 = boto3.client("s3", region_name=REGIAO)
     agora = pd.Timestamp.now(tz=FUSO)
     bucket_silver = bucket
     hosts = sorted(catalogo)
     df = carregar_silver(s3, bucket_silver, hosts, agora,
-                         inicio=agora - pd.Timedelta(days=45), colunas=OPERADOR_COLUNAS)
+                         inicio=agora - pd.Timedelta(days=45), colunas=OPERADOR_COLUNAS,
+                         contexto=contexto, cache_nome="telemetria_45d")
     if df.empty:
         raise ValueError("Silver sem leituras válidas no período; publicação cancelada.")
 
@@ -2880,7 +3370,7 @@ def executar_operador():
 
 
 def lambda_handler_operador(event, context):
-    for variavel in ("BUCKET_NAME", "DISCO_VOLUME"):
+    for variavel in ("DISCO_VOLUME",):
         if not os.getenv(variavel):
             raise ValueError(f"Configure a variável {variavel} na Lambda.")
     if not os.getenv("HOSTNAMES") and not os.getenv("OPERADOR_EMPRESA_ID"):
@@ -2889,7 +3379,7 @@ def lambda_handler_operador(event, context):
         for variavel in ("DB_HOST", "DB_USER", "DB_PASSWORD", "DB_DATABASE"):
             if not os.getenv(variavel):
                 raise ValueError(f"Configure a variável {variavel} na Lambda.")
-    return executar_operador()
+    return executar_operador(context)
 
 
 # ---------------------------------------------------------------------------
@@ -2969,7 +3459,7 @@ def expandir_df_para_hosts_demo(df, hosts_demo):
 
 
 def catalogo_billing_de_dataframe(df):
-    empresa_padrao = int(os.getenv("BILLING_EMPRESA_PADRAO", "1"))
+    empresa_padrao = BILLING_EMPRESA_PADRAO
     hosts = sorted(df["HOSTNAME"].dropna().astype(str).str.strip().unique().tolist())
     empresas_por_host = {}
     if "EMPRESA_ID" in df.columns:
@@ -3510,22 +4000,33 @@ def publicar_billing_no_s3(s3, bucket, registros, inicio, fim):
     }
 
 
-def executar_billing():
+def executar_billing(contexto=None):
+    verificar_prazo(contexto, "início do billing")
     agora = pd.Timestamp.now(tz=FUSO)
     ano_ref = ano_referencia_setembro(agora)
     inicio = pd.Timestamp(year=ano_ref, month=9, day=1, hour=0, minute=0, second=0, tz=FUSO)
     fim_execucao = limite_sintetico_billing(agora)
     fim_sintetico = limite_sintetico_billing(agora)
 
-    s3 = boto3.client("s3", region_name=os.getenv("AWS_REGION", os.getenv("REGION_NAME", "us-east-1")))
-    bucket = os.environ["BUCKET_NAME"]
+    s3 = boto3.client("s3", region_name=REGIAO)
+    bucket = BUCKET_NAME
     mapa_tarifas = montar_mapa_tarifas(inicio, fim_execucao)
     if BILLING_USAR_DADOS_SINTETICOS and BILLING_FIXAR_CUSTO_SINTETICO:
         mapa_tarifas = {}
         print("Billing: custo sintético fixo ativado (tarifa horária usa fallback constante).")
 
+    resposta_parametros_api = carregar_parametros_billing_api()
+    parametros_api = resposta_parametros_api.get("parametros", {})
+    empresa_id_api = resposta_parametros_api.get("empresa_id")
+    hostnames_empresa_api = resposta_parametros_api.get("hostnames_empresa") or []
+    catalogo_api = resposta_parametros_api.get("catalogo_api") or {}
+    hosts_silver = sorted(set(hostnames_empresa_api or list(catalogo_api))) or None
+
     try:
-        df = carregar_silver_billing(s3, bucket, agora, inicio=inicio, colunas=COLUNAS)
+        df = carregar_silver_billing(
+            s3, bucket, agora, inicio=inicio, colunas=COLUNAS,
+            hosts=hosts_silver, contexto=contexto, cache_nome="billing"
+        )
     except ClientError as erro:
         if erro.response.get("Error", {}).get("Code") in ("AccessDenied", "AllAccessDisabled"):
             print("Billing: sem permissão de listagem no S3; usando Silver local.")
@@ -3540,14 +4041,8 @@ def executar_billing():
         df = expandir_df_para_hosts_demo(df, BILLING_HOSTNAMES_DEMO)
     catalogo = catalogo_billing_de_dataframe(df)
 
-    resposta_parametros_api = carregar_parametros_billing_api()
-    parametros_api = resposta_parametros_api.get("parametros", {})
-    empresa_id_api = resposta_parametros_api.get("empresa_id")
-    hostnames_empresa_api = resposta_parametros_api.get("hostnames_empresa") or []
-    catalogo_api = resposta_parametros_api.get("catalogo_api") or {}
-
     if catalogo_api:
-        empresa_padrao = int(os.getenv("BILLING_EMPRESA_PADRAO", "1"))
+        empresa_padrao = BILLING_EMPRESA_PADRAO
         empresa_catalogo = int(empresa_id_api) if isinstance(empresa_id_api, int) and empresa_id_api > 0 else empresa_padrao
         catalogo = {
             host: {
@@ -3605,11 +4100,7 @@ def executar_billing():
 
 
 def lambda_handler_billing(event, context):
-    for variavel in ("BUCKET_NAME",):
-        if not os.getenv(variavel):
-            raise ValueError(f"Configure a variável {variavel} na Lambda.")
-
-    return executar_billing()
+    return executar_billing(context)
 
 
 def executar_todas_dashboards():
