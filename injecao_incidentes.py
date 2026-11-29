@@ -111,6 +111,7 @@ class InjetorIncidentes:
         self.cenarios = permitidos
         self.rotulos_dir = Path(os.getenv("INJETAR_ROTULOS_DIR", "./rotulos"))
         self.estado_path = Path(os.getenv("INJETAR_ESTADO", f"./estado_injecao_{host}.json"))
+        self.persistir_estado = os.getenv("INJETAR_PERSISTIR_ESTADO", "1") == "1"
         self.dry_run = os.getenv("INJETAR_DRY_RUN", "0") == "1"
         self.dry_run_dir = Path(os.getenv("INJETAR_DRY_RUN_DIR", "./dry-run"))
         self.base = {
@@ -132,7 +133,7 @@ class InjetorIncidentes:
             self._inicializar(time.time())
 
     def _carregar_estado(self) -> None:
-        if not self.ativo or not self.estado_path.is_file():
+        if not self.ativo or not self.persistir_estado or not self.estado_path.is_file():
             return
         try:
             dados = json.loads(self.estado_path.read_text(encoding="utf-8"))
@@ -155,7 +156,7 @@ class InjetorIncidentes:
             self.rng.setstate((estado_rng[0], tuple(estado_rng[1]), estado_rng[2]))
 
     def salvar_estado(self) -> None:
-        if not self.ativo:
+        if not self.ativo or not self.persistir_estado:
             return
         estado_rng = self.rng.getstate()
         estado = {
