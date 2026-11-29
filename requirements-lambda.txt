@@ -8,3 +8,4 @@ psutil>=6,<8
 pymysql>=1.1,<2
 scikit-learn==1.9.1
 joblib==1.6.0
+pyarrow==20.0.0
