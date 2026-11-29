@@ -126,7 +126,26 @@ def buscar_hosts(cluster_id):
         conexao.close()
 
 
+def ler_catalogo_gold():
+    configuracao = os.getenv("GOLD_CLUSTER_POR_HOST")
+    if not configuracao:
+        return {}
+    catalogo = json.loads(configuracao)
+    if not isinstance(catalogo, dict) or not catalogo or any(
+        not host.strip() or type(cluster) is not int or cluster <= 0
+        for host, cluster in catalogo.items()
+    ):
+        raise ValueError("GOLD_CLUSTER_POR_HOST deve mapear hostnames para IDs de cluster positivos.")
+    return catalogo
+
+
 def buscar_hosts_operador():
+    catalogo_gold = ler_catalogo_gold()
+    if catalogo_gold:
+        return {
+            host: {"hostname": host, "id_cluster": cluster, "limites": {}}
+            for host, cluster in catalogo_gold.items()
+        }
     if os.getenv("HOSTNAMES"):
         hosts = json.loads(os.environ["HOSTNAMES"])
         if not isinstance(hosts, list) or not hosts or not all(
@@ -946,39 +965,59 @@ def executar(contexto=None):
     if not 0 < PASSO <= 300 or 3600 % PASSO or not 0 < COBERTURA <= 1:
         raise ValueError("COLETA_SEGUNDOS deve dividir 3600; cobertura deve estar entre 0 e 1.")
     bucket = BUCKET_NAME
-    cluster_id = int(os.environ["GESTOR_CLUSTER_ID"])
-    if cluster_id <= 0:
-        raise ValueError("GESTOR_CLUSTER_ID inválido.")
-    hosts = buscar_hosts(cluster_id)
-    if not hosts:
+    cluster_padrao = int(os.getenv("GESTOR_CLUSTER_ID") or "0")
+    catalogo = ler_catalogo_gold()
+    if not catalogo:
+        if cluster_padrao <= 0:
+            raise ValueError("GESTOR_CLUSTER_ID inválido.")
+        catalogo = dict.fromkeys(buscar_hosts(cluster_padrao), cluster_padrao)
+    if not catalogo:
         raise ValueError("Cluster sem nodes cadastrados.")
+
     s3 = boto3.client("s3", region_name=REGIAO)
     agora = pd.Timestamp.now(tz=FUSO)
     hoje = agora.normalize()
     semana = hoje - pd.Timedelta(days=hoje.dayofweek)
-    base = f"{GOLD}/cluster={cluster_id}"
-    nodes = []
-    coletados_ate = []
-    with closing(iterar_telemetria_por_host(s3, bucket, hosts, agora, contexto)) as telemetria:
+    por_cluster = {}
+    with closing(iterar_telemetria_por_host(s3, bucket, sorted(catalogo), agora, contexto)) as telemetria:
         for host, g in telemetria:
-            coletados_ate.append(g["TIMESTAMP"].max())
-            nodes.append(montar_no_operador(s3, bucket, g, host, cluster_id, {}, agora, hoje, semana))
-    if not nodes:
+            cluster = catalogo[host]
+            no = montar_no_operador(s3, bucket, g, host, cluster, {}, agora, hoje, semana)
+            por_cluster.setdefault(cluster, []).append((no, g["TIMESTAMP"].max()))
+    if not por_cluster:
         raise ValueError("Silver sem leituras válidas no período; publicação cancelada.")
-    painel = {"schema_version": 2,
-              "metadados": {"cluster_id": cluster_id, "gerado_em": agora,
-                            "gerado_em_utc": agora.tz_convert("UTC").isoformat(),
-                            "telemetria_ate": max(coletados_ate), "demonstrativo": False},
-              "nodes": nodes}
-    chave = f"{base}/dashboard.json"
-    gravar(s3, bucket, chave, painel)
-    print(f"Gold publicada: s3://{bucket}/{chave} | {len(nodes)} nodes com telemetria")
-    return {"bucket": bucket, "chave": chave, "nodes": len(nodes)}
+
+    chaves = {}
+    for cluster, itens in sorted(por_cluster.items()):
+        painel = {
+            "schema_version": 2,
+            "metadados": {
+                "cluster_id": cluster,
+                "gerado_em": agora,
+                "gerado_em_utc": agora.tz_convert("UTC").isoformat(),
+                "telemetria_ate": max(data for _, data in itens),
+                "demonstrativo": False,
+            },
+            "nodes": [no for no, _ in itens],
+        }
+        chave = f"{GOLD}/cluster={cluster}/dashboard.json"
+        gravar(s3, bucket, chave, painel)
+        chaves[cluster] = chave
+        print(f"Gold publicada: s3://{bucket}/{chave} | {len(itens)} nodes com telemetria")
+    return {
+        "bucket": bucket,
+        "chave": chaves.get(cluster_padrao, next(iter(chaves.values()))),
+        "chaves": list(chaves.values()),
+        "nodes": sum(len(itens) for itens in por_cluster.values()),
+    }
 
 
 def lambda_handler(event, context):
     """Entrada da Lambda; a execução é acionada externamente."""
-    for variavel in ("GESTOR_CLUSTER_ID", "HOSTNAMES", "DISCO_VOLUME"):
+    variaveis = ("DISCO_VOLUME",) if os.getenv("GOLD_CLUSTER_POR_HOST") else (
+        "GESTOR_CLUSTER_ID", "HOSTNAMES", "DISCO_VOLUME"
+    )
+    for variavel in variaveis:
         if not os.getenv(variavel):
             raise ValueError(f"Configure a variável {variavel} na Lambda.")
     return executar(context)
@@ -3376,7 +3415,7 @@ def executar_operador(contexto=None):
     if not todos:
         raise ValueError("Nenhum node com telemetria válida na Silver.")
 
-    empresa = os.getenv("OPERADOR_EMPRESA_ID")
+    empresa = None if os.getenv("GOLD_CLUSTER_POR_HOST") else os.getenv("OPERADOR_EMPRESA_ID")
     metadados = {
         "gerado_em": agora,
         "gerado_em_utc": agora.tz_convert("UTC").isoformat(),
@@ -3416,9 +3455,9 @@ def lambda_handler_operador(event, context):
     for variavel in ("DISCO_VOLUME",):
         if not os.getenv(variavel):
             raise ValueError(f"Configure a variável {variavel} na Lambda.")
-    if not os.getenv("HOSTNAMES") and not os.getenv("OPERADOR_EMPRESA_ID"):
-        raise ValueError("Configure HOSTNAMES ou OPERADOR_EMPRESA_ID na Lambda.")
-    if not os.getenv("HOSTNAMES"):
+    if not (os.getenv("GOLD_CLUSTER_POR_HOST") or os.getenv("HOSTNAMES")):
+        if not os.getenv("OPERADOR_EMPRESA_ID"):
+            raise ValueError("Configure GOLD_CLUSTER_POR_HOST, HOSTNAMES ou OPERADOR_EMPRESA_ID na Lambda.")
         for variavel in ("DB_HOST", "DB_USER", "DB_PASSWORD", "DB_DATABASE"):
             if not os.getenv(variavel):
                 raise ValueError(f"Configure a variável {variavel} na Lambda.")
