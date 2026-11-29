@@ -27,6 +27,7 @@ import sys
 import tempfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -35,6 +36,9 @@ from zoneinfo import ZoneInfo
 import boto3
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import requests
 from botocore.exceptions import ClientError
 from dotenv import load_dotenv
@@ -342,7 +346,6 @@ def gravar_pickle_cache(s3, bucket, nome, objeto):
 
 
 def _processar_csv_telemetria(corpo, hosts, inicio, agora, permitidas, colunas, chave):
-    partes = []
     with io.TextIOWrapper(corpo, encoding="utf-8-sig") as texto:
         for df in pd.read_csv(texto, sep=";", chunksize=50000,
                               usecols=lambda nome: nome in permitidas,
@@ -375,67 +378,117 @@ def _processar_csv_telemetria(corpo, hosts, inicio, agora, permitidas, colunas, 
             if "RAM_AVAILABLE" in colunas and "RAM_TOTAL" in df:
                 df["RAM_AVAILABLE"] = df["RAM_AVAILABLE"].where(
                     (df["RAM_TOTAL"] > 0) & (df["RAM_AVAILABLE"] <= df["RAM_TOTAL"]))
-            partes.append(df[["HOSTNAME", "TIMESTAMP"] + colunas])
-    return partes
+            yield df[["HOSTNAME", "TIMESTAMP"] + colunas]
 
 
-def carregar_silver_com_cache(s3, bucket, hosts, agora, inicio, colunas, contexto, nome):
-    colunas = list(dict.fromkeys(colunas))
+def _lotes_parquet_telemetria(s3, bucket, chave, campos, contexto, diretorio):
+    try:
+        resposta = s3.get_object(Bucket=bucket, Key=chave)
+    except ClientError as erro:
+        if erro.response.get("Error", {}).get("Code") in ("NoSuchKey", "NotFound", "404"):
+            return
+        raise
+
+    # O Parquet exige acesso aleatório. Copia o objeto em blocos para /tmp.
+    with tempfile.TemporaryFile(dir=diretorio) as temporario:
+        with closing(resposta["Body"]) as corpo:
+            for bloco in corpo.iter_chunks(chunk_size=1024 * 1024):
+                verificar_prazo(contexto, f"download de {chave}")
+                temporario.write(bloco)
+        temporario.seek(0)
+        with closing(pq.ParquetFile(temporario)) as parquet:
+            presentes = set(parquet.schema_arrow.names)
+            if not {"HOSTNAME", "TIMESTAMP"}.issubset(presentes):
+                raise ValueError(f"Parquet sem identificação: {chave}")
+            colunas = [campo for campo in campos if campo in presentes]
+            for lote in parquet.iter_batches(batch_size=50000, columns=colunas):
+                verificar_prazo(contexto, f"leitura de {chave}")
+                yield pa.Table.from_batches([lote])
+
+
+def _guardar_lote_por_host(lote, diretorio, caminhos):
+    nomes = lote["HOSTNAME"]
+    for host in pc.unique(nomes).to_pylist():
+        if host in caminhos:
+            with tempfile.NamedTemporaryFile(dir=diretorio, suffix=".parquet", delete=False) as arquivo:
+                pq.write_table(lote.filter(pc.equal(nomes, host)), arquivo)
+                caminhos[host].append(arquivo.name)
+
+
+def iterar_telemetria_por_host(s3, bucket, hosts, agora, contexto=None):
+    nome = "telemetria_45d"
+    inicio = agora - pd.Timedelta(days=45)
+    colunas = OPERADOR_COLUNAS
+    campos = ["HOSTNAME", "TIMESTAMP"] + colunas
     chaves = listar_chaves_silver(s3, bucket, inicio, agora, hosts, contexto)
     manifest = ler_manifest_cache(s3, bucket, nome)
     novas = [chave for chave in chaves if chave not in manifest["chaves"]]
+    deltas = list(manifest["deltas"])
     print(f"Silver {nome}: {len(chaves)} CSVs na janela | {len(novas)} novos", flush=True)
 
-    partes = []
-    cache = ler_parquet_cache(s3, bucket, nome)
-    if cache is not None and not cache.empty:
-        partes.append(cache)
-    for delta in manifest["deltas"]:
-        dados = ler_cache_s3(s3, bucket, delta)
-        if dados is not None:
-            partes.append(pd.read_parquet(io.BytesIO(dados)))
+    with tempfile.TemporaryDirectory(prefix="nautilus-telemetria-") as diretorio:
+        anteriores = {host: [] for host in hosts}
+        recentes = {host: [] for host in hosts}
+        for chave in [chave_cache(nome, "parquet"), *deltas]:
+            with closing(_lotes_parquet_telemetria(s3, bucket, chave, campos, contexto, diretorio)) as lotes:
+                for lote in lotes:
+                    datas = lote["TIMESTAMP"]
+                    tipo = datas.type
+                    if tipo.tz is None:
+                        datas = pa.array(datas.to_pandas().dt.tz_localize(FUSO, ambiguous="NaT", nonexistent="NaT"))
+                        lote = lote.set_column(lote.schema.get_field_index("TIMESTAMP"), "TIMESTAMP", datas)
+                        tipo = datas.type
+                    limite_inferior = pa.scalar(inicio.ceil(tipo.unit), type=tipo)
+                    limite_superior = pa.scalar(agora.floor(tipo.unit), type=tipo)
+                    na_janela = pc.and_(pc.greater_equal(datas, limite_inferior),
+                                        pc.less_equal(datas, limite_superior))
+                    _guardar_lote_por_host(lote.filter(na_janela), diretorio, anteriores)
 
-    novas_partes = []
-    permitidas = set(["HOSTNAME", "TIMESTAMP"] + colunas)
-    for chave, corpo in iterar_csvs_s3(s3, bucket, novas, contexto):
-        novas_partes.extend(_processar_csv_telemetria(
-            corpo, hosts, inicio, agora, permitidas, colunas, chave
-        ))
+        permitidas = set(campos)
+        for chave in novas:
+            verificar_prazo(contexto, f"leitura de {chave}")
+            resposta = s3.get_object(Bucket=bucket, Key=chave)
+            with closing(resposta["Body"]) as corpo:
+                for parte in _processar_csv_telemetria(corpo, hosts, inicio, agora, permitidas, colunas, chave):
+                    verificar_prazo(contexto, f"processamento de {chave}")
+                    lote = pa.Table.from_pandas(parte, preserve_index=False)
+                    _guardar_lote_por_host(lote, diretorio, recentes)
 
-    if not partes and not novas_partes:
-        raise ValueError("Nenhum dado Silver encontrado para os hosts do cluster.")
-    df = pd.concat(partes + novas_partes, ignore_index=True)
-    df = df[df["TIMESTAMP"].between(inicio, agora)].copy()
-    df = (df.drop_duplicates(["HOSTNAME", "TIMESTAMP"])
-            .sort_values(["HOSTNAME", "TIMESTAMP"]))
-    for coluna in colunas:
-        if coluna not in df:
-            df[coluna] = np.nan
-    df = df[["HOSTNAME", "TIMESTAMP"] + colunas]
+        print(f"Silver {nome}: dados separados por node", flush=True)
+        for host in anteriores:
+            verificar_prazo(contexto, f"montagem da telemetria de {host}")
+            caminhos = anteriores[host] + recentes[host]
+            if not caminhos:
+                continue
+            partes = [pd.read_parquet(caminho) for caminho in caminhos]
+            if recentes[host]:
+                qtd = len(recentes[host])
+                chave_delta = chave_cache(f"{nome}/delta_{len(deltas) + 1:06d}", "parquet")
+                atualizacao = partes[-1] if qtd == 1 else pd.concat(partes[-qtd:], ignore_index=True)
+                with tempfile.TemporaryFile(dir=diretorio) as parquet:
+                    atualizacao.to_parquet(parquet, index=False, compression="snappy")
+                    parquet.seek(0)
+                    gravar_cache_s3(s3, bucket, chave_delta, parquet)
+                del atualizacao
+                deltas.append(chave_delta)
 
-    if novas:
-        deltas = list(manifest["deltas"])
-        if novas_partes:
-            indice = len(deltas) + 1
-            chave_delta = chave_cache(f"{nome}/delta_{indice:06d}", "parquet")
-            gravar_cache_s3(
-                s3, bucket, chave_delta,
-                parquet_para_bytes(pd.concat(novas_partes, ignore_index=True))
-            )
-            deltas.append(chave_delta)
-        gravar_manifest_cache(s3, bucket, nome, chaves, deltas)
-    return df
+            df = partes[0] if len(partes) == 1 else pd.concat(partes, ignore_index=True)
+            partes.clear()
+            df["TIMESTAMP"] = pd.to_datetime(df["TIMESTAMP"], utc=True).dt.tz_convert(FUSO)
+            df = df.drop_duplicates(["HOSTNAME", "TIMESTAMP"]).sort_values("TIMESTAMP")
+            yield host, df.reindex(columns=campos)
+
+        if novas:
+            # Gestor e operador usam o mesmo cache e podem consultar conjuntos distintos de nodes.
+            outras_chaves = {
+                chave for chave in manifest["chaves"]
+                if hostname_da_chave(chave) not in anteriores
+                and chave_dentro_janela(chave, inicio, agora)
+            }
+            gravar_manifest_cache(s3, bucket, nome, outras_chaves.union(chaves), deltas)
 
 
-def carregar_silver(s3, bucket, hosts, agora, inicio=None, colunas=None, contexto=None, cache_nome=None):
-    if cache_nome:
-        if inicio is None:
-            inicio = agora - pd.Timedelta(days=45)
-        if colunas is None:
-            colunas = OPERADOR_COLUNAS
-        return carregar_silver_com_cache(
-            s3, bucket, hosts, agora, inicio, colunas, contexto, cache_nome
-        )
+def carregar_silver(s3, bucket, hosts, agora, inicio=None, colunas=None, contexto=None):
     partes = []
     if inicio is None:
         inicio = agora - pd.Timedelta(days=45)
@@ -901,24 +954,21 @@ def executar(contexto=None):
         raise ValueError("Cluster sem nodes cadastrados.")
     s3 = boto3.client("s3", region_name=REGIAO)
     agora = pd.Timestamp.now(tz=FUSO)
-    bucket_silver = bucket
-    df = carregar_silver(s3, bucket_silver, hosts, agora, contexto=contexto,
-                         cache_nome="telemetria_45d")
-    if df.empty:
-        raise ValueError("Silver sem leituras válidas no período; publicação cancelada.")
     hoje = agora.normalize()
     semana = hoje - pd.Timedelta(days=hoje.dayofweek)
     base = f"{GOLD}/cluster={cluster_id}"
     nodes = []
-    for host in hosts:
-        g = df[df["HOSTNAME"] == host].copy()
-        if g.empty:
-            continue
-        nodes.append(montar_no_operador(s3, bucket, g, host, cluster_id, {}, agora, hoje, semana))
+    coletados_ate = []
+    with closing(iterar_telemetria_por_host(s3, bucket, hosts, agora, contexto)) as telemetria:
+        for host, g in telemetria:
+            coletados_ate.append(g["TIMESTAMP"].max())
+            nodes.append(montar_no_operador(s3, bucket, g, host, cluster_id, {}, agora, hoje, semana))
+    if not nodes:
+        raise ValueError("Silver sem leituras válidas no período; publicação cancelada.")
     painel = {"schema_version": 2,
               "metadados": {"cluster_id": cluster_id, "gerado_em": agora,
                             "gerado_em_utc": agora.tz_convert("UTC").isoformat(),
-                            "telemetria_ate": df["TIMESTAMP"].max(), "demonstrativo": False},
+                            "telemetria_ate": max(coletados_ate), "demonstrativo": False},
               "nodes": nodes}
     chave = f"{base}/dashboard.json"
     gravar(s3, bucket, chave, painel)
@@ -3307,28 +3357,21 @@ def executar_operador(contexto=None):
     bucket = BUCKET_NAME
     s3 = boto3.client("s3", region_name=REGIAO)
     agora = pd.Timestamp.now(tz=FUSO)
-    bucket_silver = bucket
     hosts = sorted(catalogo)
-    df = carregar_silver(s3, bucket_silver, hosts, agora,
-                         inicio=agora - pd.Timedelta(days=45), colunas=OPERADOR_COLUNAS,
-                         contexto=contexto, cache_nome="telemetria_45d")
-    if df.empty:
-        raise ValueError("Silver sem leituras válidas no período; publicação cancelada.")
-
     hoje = agora.normalize()
     semana = hoje - pd.Timedelta(days=hoje.dayofweek)
     todos = []
     por_cluster = {}
-    for host in hosts:
-        informacao = catalogo[host]
-        g = df[df["HOSTNAME"] == host].copy()
-        if g.empty:
-            continue
-        no = montar_no_operador(s3, bucket, g, host, informacao["id_cluster"],
-                                informacao["limites"], agora, hoje, semana)
-        no["telemetria_24h"] = telemetria_recente_operador(g, agora)
-        todos.append(no)
-        por_cluster.setdefault(informacao["id_cluster"], []).append(no)
+    coletados_ate = []
+    with closing(iterar_telemetria_por_host(s3, bucket, hosts, agora, contexto)) as telemetria:
+        for host, g in telemetria:
+            informacao = catalogo[host]
+            coletados_ate.append(g["TIMESTAMP"].max())
+            no = montar_no_operador(s3, bucket, g, host, informacao["id_cluster"],
+                                    informacao["limites"], agora, hoje, semana)
+            no["telemetria_24h"] = telemetria_recente_operador(g, agora)
+            todos.append(no)
+            por_cluster.setdefault(informacao["id_cluster"], []).append(no)
 
     if not todos:
         raise ValueError("Nenhum node com telemetria válida na Silver.")
@@ -3337,7 +3380,7 @@ def executar_operador(contexto=None):
     metadados = {
         "gerado_em": agora,
         "gerado_em_utc": agora.tz_convert("UTC").isoformat(),
-        "telemetria_ate": df["TIMESTAMP"].max(),
+        "telemetria_ate": max(coletados_ate),
         "demonstrativo": False,
         "origem": SILVER,
         "empresa_id": int(empresa) if empresa and empresa.isdigit() else None,
