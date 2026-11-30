@@ -4092,12 +4092,13 @@ def executar_billing(contexto=None):
 
     s3 = boto3.client("s3", region_name=REGIAO)
     bucket = BUCKET_NAME
-    mapa_tarifas = montar_mapa_tarifas(inicio, fim_execucao)
+    resposta_parametros_api = carregar_parametros_billing_api()
     if BILLING_USAR_DADOS_SINTETICOS and BILLING_FIXAR_CUSTO_SINTETICO:
         mapa_tarifas = {}
         print("Billing: custo sintético fixo ativado (tarifa horária usa fallback constante).")
+    else:
+        mapa_tarifas = montar_mapa_tarifas(inicio, fim_execucao)
 
-    resposta_parametros_api = carregar_parametros_billing_api()
     parametros_api = resposta_parametros_api.get("parametros", {})
     empresa_id_api = resposta_parametros_api.get("empresa_id")
     hostnames_empresa_api = resposta_parametros_api.get("hostnames_empresa") or []

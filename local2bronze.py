@@ -255,8 +255,7 @@ def enviar_lote(linhas, rotulos=None):
             enviado = True
         else:
             enviado = upload_file(caminho_local, os.getenv('BUCKET_NAME'), objeto)
-        salvar_copia_billing_local(caminho_local, nome_caminho)
-        return upload_file(caminho_local, os.getenv('BUCKET_NAME'), objeto)
+            salvar_copia_billing_local(caminho_local, nome_caminho)
     finally:
         if not injetor.dry_run and os.path.exists(caminho_local):
             os.remove(caminho_local)
